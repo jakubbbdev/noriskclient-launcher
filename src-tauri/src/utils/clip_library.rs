@@ -666,7 +666,27 @@ fn beside(dir: &Path, source: &Path, suffix: &str, extension: &str) -> Result<Pa
         .ok_or_else(|| AppError::Other("that clip has no usable name".into()))?;
 
     let base = unsuffixed(stem, suffix);
-    let reserved_for = plain(source.clone());
+    reserve(&dir, base, suffix, extension, vec![plain(source.clone())])
+}
+
+pub fn joined_destination(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| AppError::Other(format!("clip folder is unreadable: {e}")))?;
+    let sources = sources
+        .iter()
+        .map(|source| resolve_clip(&dir, source))
+        .collect::<Result<Vec<PathBuf>>>()?;
+    reserve(&dir, "montage", "", "mp4", sources)
+}
+
+fn reserve(
+    dir: &Path,
+    base: &str,
+    suffix: &str,
+    extension: &str,
+    sources: Vec<PathBuf>,
+) -> Result<PathBuf> {
     let mut pending = PENDING.lock().unwrap_or_else(|poison| poison.into_inner());
 
     for attempt in 0..1000 {
@@ -678,7 +698,7 @@ fn beside(dir: &Path, source: &Path, suffix: &str, extension: &str) -> Result<Pa
         let candidate = plain(dir.join(name));
         let key = reservation(&candidate);
         if !candidate.exists() && !pending.contains_key(&key) {
-            pending.insert(key, reserved_for);
+            pending.insert(key, sources);
             return Ok(candidate);
         }
     }
@@ -699,7 +719,7 @@ fn unsuffixed<'a>(stem: &'a str, suffix: &str) -> &'a str {
         .unwrap_or(stem)
 }
 
-static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, PathBuf>> =
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, Vec<PathBuf>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn sources_in_use() -> Vec<PathBuf> {
@@ -707,8 +727,40 @@ fn sources_in_use() -> Vec<PathBuf> {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .values()
+        .flatten()
         .cloned()
         .collect()
+}
+
+pub fn being_joined(clip: &Path) -> bool {
+    let clip = reservation(&resolved(clip));
+    PENDING
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .values()
+        .filter(|sources| sources.len() > 1)
+        .flatten()
+        .any(|source| reservation(source) == clip)
+}
+
+pub fn describe_join(joined: &norisk_ipc::JoinedClip) -> ClipDetails {
+    let parts: Vec<ClipDetails> =
+        joined.sources.iter().map(|source| read_details(source).unwrap_or_default()).collect();
+    let common = |of: fn(&ClipDetails) -> &Option<String>| {
+        let first = of(parts.first()?).clone()?;
+        parts.iter().all(|part| of(part).as_ref() == Some(&first)).then_some(first)
+    };
+    ClipDetails {
+        duration_seconds: joined.duration_seconds as f32,
+        width: joined.width,
+        height: joined.height,
+        fps: joined.fps,
+        peak_step_ms: norisk_ipc::PEAK_STEP_MS,
+        audio_tracks: Vec::new(),
+        game: common(|part| &part.game),
+        server: common(|part| &part.server),
+        favourite: false,
+    }
 }
 
 pub fn describe_export(exported: &norisk_ipc::ExportedClip) -> ClipDetails {

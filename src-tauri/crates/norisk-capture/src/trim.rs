@@ -396,7 +396,7 @@ impl SourceClip {
     }
 }
 
-pub fn read(path: &Path) -> Result<SourceClip> {
+pub(crate) fn open_input(path: &Path) -> Result<InputGuard> {
     let c_path = CString::new(path.as_os_str().to_string_lossy().as_bytes())
         .context("the clip path contains an interior nul")?;
 
@@ -411,24 +411,37 @@ pub fn read(path: &Path) -> Result<SourceClip> {
         if rc < 0 {
             bail!("could not open {}: {}", path.display(), av_error(rc));
         }
-        let _guard = InputGuard(format_ctx);
+        let guard = InputGuard(format_ctx);
 
         let rc = ff::avformat_find_stream_info(format_ctx, std::ptr::null_mut());
         if rc < 0 {
             bail!("could not read the streams in {}: {}", path.display(), av_error(rc));
         }
+        Ok(guard)
+    }
+}
 
-        let video_index = ff::av_find_best_stream(
-            format_ctx,
-            ff::AVMediaType::AVMEDIA_TYPE_VIDEO,
-            -1,
-            -1,
-            std::ptr::null_mut(),
-            0,
-        );
-        if video_index < 0 {
-            bail!("{} has no video track", path.display());
-        }
+pub(crate) unsafe fn picture_stream(format_ctx: *mut ff::AVFormatContext, path: &Path) -> Result<i32> {
+    let index = ff::av_find_best_stream(
+        format_ctx,
+        ff::AVMediaType::AVMEDIA_TYPE_VIDEO,
+        -1,
+        -1,
+        std::ptr::null_mut(),
+        0,
+    );
+    if index < 0 {
+        bail!("{} has no video track", path.display());
+    }
+    Ok(index)
+}
+
+pub fn read(path: &Path) -> Result<SourceClip> {
+    let input = open_input(path)?;
+    let format_ctx = input.0;
+
+    unsafe {
+        let video_index = picture_stream(format_ctx, path)?;
 
         let track = video_track(format_ctx, video_index)?;
 
@@ -523,7 +536,7 @@ pub fn read(path: &Path) -> Result<SourceClip> {
     }
 }
 
-unsafe fn video_track(format_ctx: *mut ff::AVFormatContext, index: i32) -> Result<TrackInfo> {
+pub(crate) unsafe fn video_track(format_ctx: *mut ff::AVFormatContext, index: i32) -> Result<TrackInfo> {
     let stream = *(*format_ctx).streams.add(index as usize);
     let par = (*stream).codecpar;
 
@@ -561,7 +574,7 @@ unsafe fn video_track(format_ctx: *mut ff::AVFormatContext, index: i32) -> Resul
     })
 }
 
-unsafe fn audio_format(format_ctx: *mut ff::AVFormatContext, index: i32) -> Result<AudioFormat> {
+pub(crate) unsafe fn audio_format(format_ctx: *mut ff::AVFormatContext, index: i32) -> Result<AudioFormat> {
     let stream = *(*format_ctx).streams.add(index as usize);
     let par = (*stream).codecpar;
 
@@ -594,7 +607,7 @@ unsafe fn stream_label(stream: *mut ff::AVStream) -> String {
     String::new()
 }
 
-struct InputGuard(*mut ff::AVFormatContext);
+pub(crate) struct InputGuard(pub(crate) *mut ff::AVFormatContext);
 
 impl Drop for InputGuard {
     fn drop(&mut self) {
@@ -602,7 +615,7 @@ impl Drop for InputGuard {
     }
 }
 
-struct PacketGuard(*mut ff::AVPacket);
+pub(crate) struct PacketGuard(pub(crate) *mut ff::AVPacket);
 
 impl Drop for PacketGuard {
     fn drop(&mut self) {

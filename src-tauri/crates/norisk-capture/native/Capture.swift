@@ -262,6 +262,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 runMedia(message) { try await editMedia(message) }
             case "export_gif":
                 runMedia(message) { try await exportGif(message) }
+            case "join_clips":
+                var job = message
+                job["source"] = message["destination"]
+                runMedia(job) { try await joinMedia(message) }
             case "cancel_export":
                 if let destination = message["destination"] as? String { exports[destination]?.cancel() }
             default: break

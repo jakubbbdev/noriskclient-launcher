@@ -26,9 +26,13 @@ pub fn layout(source_width: u32, source_height: u32, ratio: Ratio) -> Option<Lay
     } else {
         (short, short * down / across)
     };
-    let (width, height) = ((width & !1) as usize, (height & !1) as usize);
+    layout_in(source_width, source_height, (width & !1) as u32, (height & !1) as u32)
+}
+
+pub fn layout_in(source_width: u32, source_height: u32, width: u32, height: u32) -> Option<Layout> {
+    let (width, height) = (width as usize, height as usize);
     let source = (source_width as usize, source_height as usize);
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || source.0 < 2 || source.1 < 2 {
         return None;
     }
 
@@ -85,6 +89,17 @@ impl Backdrop {
         let Some(plan) = layout(source_width, source_height, ratio) else {
             bail!("a {source_width}x{source_height} clip does not fit into {}:{}", ratio.0, ratio.1);
         };
+        Self::arranged(source_width, source_height, plan)
+    }
+
+    pub fn sized(source_width: u32, source_height: u32, width: u32, height: u32) -> Result<Self> {
+        let Some(plan) = layout_in(source_width, source_height, width, height) else {
+            bail!("a {source_width}x{source_height} clip does not fit into {width}x{height}");
+        };
+        Self::arranged(source_width, source_height, plan)
+    }
+
+    fn arranged(source_width: u32, source_height: u32, plan: Layout) -> Result<Self> {
         let lane = |channel: Channel| {
             let half = if channel == Channel::Luma { 1 } else { 2 };
             let source = (

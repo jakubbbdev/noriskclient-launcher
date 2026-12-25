@@ -177,6 +177,30 @@ pub fn export_gif(emit: Emit, request: norisk_ipc::ExportGifRequest) {
     );
 }
 
+pub fn join_clips(emit: Emit, request: norisk_ipc::JoinClipsRequest) {
+    spawn_export(
+        emit,
+        "nrc-join",
+        "Joining the clips failed",
+        "could not start joining the clips",
+        request.destination.clone(),
+        request.destination.clone(),
+        move |report| {
+            let started = Instant::now();
+            let joined = crate::join::join(&request, report)?;
+            log::info!(
+                "Joined {} clips into {:.1}s at {}x{} in {} ms",
+                joined.sources.len(),
+                joined.duration_seconds,
+                joined.width,
+                joined.height,
+                started.elapsed().as_millis()
+            );
+            Ok(CaptureToLauncher::ClipsJoined(joined))
+        },
+    );
+}
+
 fn spawn_export<F>(
     emit: Emit,
     thread: &str,

@@ -22,6 +22,10 @@ impl Engine {
         crate::edits::export_gif(self.emitter(), request);
     }
 
+    pub(super) fn join_clips(&self, request: norisk_ipc::JoinClipsRequest) {
+        crate::edits::join_clips(self.emitter(), request);
+    }
+
     pub(super) fn trim_clip(&self, request: norisk_ipc::TrimClipRequest) {
         crate::edits::trim_clip(self.emitter(), request);
     }

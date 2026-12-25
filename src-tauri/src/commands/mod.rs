@@ -21,6 +21,8 @@ pub mod moderation_commands;
 pub mod request_context;
 #[cfg(desktop)]
 pub mod clip_commands;
+#[cfg(desktop)]
+pub mod clip_montage;
 pub mod config_commands;
 #[cfg(desktop)]
 pub mod content_command;

@@ -1,3 +1,4 @@
+mod clip_montage;
 mod content_command;
 mod crash_fix_command;
 mod oauth_link;

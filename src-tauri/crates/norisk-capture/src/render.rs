@@ -214,9 +214,17 @@ pub fn render(
     request: &norisk_ipc::ExportVerticalRequest,
     progress: impl Fn(u32, u32) -> Result<()>,
 ) -> Result<VerticalResult> {
+    fitted(|share, encoders, used| render_with(request, &progress, share, encoders, used))
+}
+
+pub(crate) type EncoderName = &'static std::ffi::CStr;
+
+pub(crate) fn fitted<T>(
+    attempt: impl Fn(f64, &[EncoderName], &mut Option<EncoderName>) -> Result<T>,
+) -> Result<T> {
     let mut share = 1.0;
     for _ in 1..FIT_ATTEMPTS {
-        match render_once(request, &progress, share) {
+        match on_any_encoder(&attempt, share) {
             Err(e) => match e.downcast_ref::<TooLarge>() {
                 Some(&TooLarge { bytes, limit, floor: false }) => {
                     log::info!("{bytes} bytes do not fit into {limit}; rendering again with fewer");
@@ -227,16 +235,15 @@ pub fn render(
             done => return done,
         }
     }
-    render_once(request, &progress, share)
+    on_any_encoder(&attempt, share)
 }
 
-fn render_once(
-    request: &norisk_ipc::ExportVerticalRequest,
-    progress: &impl Fn(u32, u32) -> Result<()>,
+fn on_any_encoder<T>(
+    attempt: &impl Fn(f64, &[EncoderName], &mut Option<EncoderName>) -> Result<T>,
     share: f64,
-) -> Result<VerticalResult> {
+) -> Result<T> {
     let mut used = None;
-    match render_with(request, progress, share, &RENDER_ENCODERS, &mut used) {
+    match attempt(share, &RENDER_ENCODERS, &mut used) {
         Err(e)
             if e.downcast_ref::<EncoderFault>().is_some()
                 && used.is_some_and(|name| HARDWARE_ENCODERS.contains(&name)) =>
@@ -245,7 +252,7 @@ fn render_once(
                 "Rendering with {} failed ({e:#}); rendering again on the processor",
                 used.map(|name| name.to_string_lossy()).unwrap_or_default()
             );
-            render_with(request, progress, share, &[CPU_ENCODER], &mut used)
+            attempt(share, &[CPU_ENCODER], &mut used)
         }
         done => done,
     }
@@ -291,11 +298,7 @@ fn render_with(
     let mut decoder = Decoder::open(&clip.track)?;
     let gaps = Gaps::new(&request.removed, clip.first_pts, want_start, want_end);
     let seconds = (gaps.squeeze(want_end) - want_start) as f64 / TIME_BASE_DEN as f64;
-    let kbps = match request.max_bytes {
-        Some(limit) => (f64::from(fitted_kbps(limit, seconds)) * share) as u32,
-        None => request.bitrate_kbps.unwrap_or(DEFAULT_BITRATE_KBPS),
-    }
-    .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+    let kbps = wanted_kbps(request.max_bytes, request.bitrate_kbps, seconds, share);
     let bitrate = i64::from(kbps) * 1000;
     let (mut encoder, name) = Encoder::open(width, height, clip.track.fps, bitrate, encoders)?;
     *used = Some(name);
@@ -378,7 +381,7 @@ fn render_with(
     let samples = packets.len() + audio.iter().map(|track| track.packets.len()).sum::<usize>();
     let expected = bytes + samples as u64 * INDEX_BYTES_PER_SAMPLE + HEADER_BYTES;
     if let Some(limit) = request.max_bytes.filter(|limit| expected > *limit) {
-        return Err(TooLarge { bytes: expected, limit, floor: kbps == MIN_BITRATE_KBPS }.into());
+        return Err(TooLarge::new(expected, limit, kbps).into());
     }
     let end_pts = crate::trim::furthest_pts(&packets, &audio, want_end);
 
@@ -501,7 +504,7 @@ fn paint(
     Ok(())
 }
 
-struct Encoder {
+pub(crate) struct Encoder {
     context: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
 }
@@ -527,6 +530,12 @@ pub struct TooLarge {
     floor: bool,
 }
 
+impl TooLarge {
+    pub(crate) fn new(bytes: u64, limit: u64, kbps: u32) -> Self {
+        Self { bytes, limit, floor: kbps == MIN_BITRATE_KBPS }
+    }
+}
+
 impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "the clip needs {} bytes and only {} are allowed", self.bytes, self.limit)
@@ -534,6 +543,14 @@ impl std::fmt::Display for TooLarge {
 }
 
 impl std::error::Error for TooLarge {}
+
+pub(crate) fn wanted_kbps(limit: Option<u64>, chosen: Option<u32>, seconds: f64, share: f64) -> u32 {
+    match limit {
+        Some(limit) => (f64::from(fitted_kbps(limit, seconds)) * share) as u32,
+        None => chosen.unwrap_or(DEFAULT_BITRATE_KBPS),
+    }
+    .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+}
 
 pub fn fitted_kbps(limit: u64, seconds: f64) -> u32 {
     if seconds <= 0.0 {
@@ -544,7 +561,7 @@ pub fn fitted_kbps(limit: u64, seconds: f64) -> u32 {
 }
 
 #[derive(Debug)]
-struct EncoderFault;
+pub(crate) struct EncoderFault;
 
 impl std::fmt::Display for EncoderFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -553,7 +570,7 @@ impl std::fmt::Display for EncoderFault {
 }
 
 impl Encoder {
-    fn open(
+    pub(crate) fn open(
         width: u32,
         height: u32,
         fps: u32,
@@ -653,7 +670,7 @@ impl Encoder {
         }
     }
 
-    fn extradata(&self) -> Vec<u8> {
+    pub(crate) fn extradata(&self) -> Vec<u8> {
         unsafe {
             let context = &*self.context;
             if context.extradata.is_null() || context.extradata_size <= 0 {
@@ -663,7 +680,7 @@ impl Encoder {
         }
     }
 
-    fn push(&mut self, frame: Frame, crop: Crop) -> Result<Vec<Packet>> {
+    pub(crate) fn push(&mut self, frame: Frame, crop: Crop) -> Result<Vec<Packet>> {
         unsafe {
             let (left, right, top, bottom) = crop;
             (*frame.0).crop_left = left as usize;
@@ -689,7 +706,7 @@ impl Encoder {
         self.drain()
     }
 
-    fn finish(&mut self) -> Result<Vec<Packet>> {
+    pub(crate) fn finish(&mut self) -> Result<Vec<Packet>> {
         unsafe {
             let rc = ff::avcodec_send_frame(self.context, std::ptr::null());
             if rc < 0 && rc != ff::AVERROR_EOF {

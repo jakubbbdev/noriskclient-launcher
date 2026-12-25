@@ -204,185 +204,239 @@ fn mux(
     audio: &[AudioTrack],
     faststart: bool,
 ) -> Result<WrittenClip> {
-    let path_c = CString::new(path.to_string_lossy().as_ref())
-        .context("clip path contains an interior nul")?;
-    let named_c = CString::new(named.to_string_lossy().as_ref())
-        .context("clip path contains an interior nul")?;
-
-    unsafe {
-        let mut format_ctx: *mut ff::AVFormatContext = std::ptr::null_mut();
-        let rc = ff::avformat_alloc_output_context2(
-            &mut format_ctx,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            named_c.as_ptr(),
-        );
-        if rc < 0 || format_ctx.is_null() {
-            bail!("could not create an MP4 context: {}", av_error(rc));
+    let mut heard: Vec<&AudioTrack> = Vec::with_capacity(audio.len());
+    for (position, wanted) in audio.iter().enumerate() {
+        if wanted.usable() {
+            heard.push(wanted);
+        } else {
+            log::warn!(
+                "Audio track {position} ({}) had no packets or no header and was left out",
+                if wanted.label.is_empty() { "unnamed" } else { &wanted.label }
+            );
         }
+    }
 
-        let mut guard = FormatGuard::new(format_ctx);
+    let mut file = Mp4::create(path, named, track, &heard, faststart)?;
+    let origin = clip.playback_start_pts.min(clip.end_pts);
 
-        if faststart {
-            ff::av_freep(std::ptr::addr_of_mut!((*format_ctx).url).cast());
-            (*format_ctx).url = ff::av_strdup(path_c.as_ptr());
-            if (*format_ctx).url.is_null() {
-                bail!("could not name the MP4 output");
+    let mut queue: Vec<(usize, &crate::buffer::Packet)> =
+        clip.packets.iter().map(|packet| (Mp4::PICTURE, packet)).collect();
+    for (index, source) in heard.iter().enumerate() {
+        queue.extend(source.packets.iter().map(|packet| (Mp4::FIRST_SOUND + index, packet)));
+    }
+    queue.sort_by_key(|(_, packet)| packet.dts);
+
+    for (stream, packet) in queue {
+        file.write(stream, packet, origin)?;
+    }
+
+    Ok(WrittenClip {
+        path: path.to_path_buf(),
+        duration_seconds: clip.duration_seconds(track.time_base_den),
+        size_bytes: file.finish()?,
+        width: track.width,
+        height: track.height,
+        frames: clip.packets.len(),
+    })
+}
+
+struct Lane {
+    index: i32,
+    time_base: ff::AVRational,
+    ticks: i64,
+}
+
+pub(crate) struct Mp4 {
+    context: FormatGuard,
+    packet: PacketGuard,
+    path: PathBuf,
+    time_base: ff::AVRational,
+    lanes: Vec<Lane>,
+}
+
+impl Mp4 {
+    pub(crate) const PICTURE: usize = 0;
+    pub(crate) const FIRST_SOUND: usize = 1;
+
+    pub(crate) fn create(
+        path: &Path,
+        named: &Path,
+        track: &TrackInfo,
+        audio: &[&AudioTrack],
+        faststart: bool,
+    ) -> Result<Self> {
+        let path_c = CString::new(path.to_string_lossy().as_ref())
+            .context("clip path contains an interior nul")?;
+        let named_c = CString::new(named.to_string_lossy().as_ref())
+            .context("clip path contains an interior nul")?;
+
+        unsafe {
+            let mut format_ctx: *mut ff::AVFormatContext = std::ptr::null_mut();
+            let rc = ff::avformat_alloc_output_context2(
+                &mut format_ctx,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                named_c.as_ptr(),
+            );
+            if rc < 0 || format_ctx.is_null() {
+                bail!("could not create an MP4 context: {}", av_error(rc));
             }
-        }
 
-        let stream = ff::avformat_new_stream(format_ctx, std::ptr::null());
-        if stream.is_null() {
-            bail!("avformat_new_stream failed");
-        }
+            let mut guard = FormatGuard::new(format_ctx);
 
-        let params = (*stream).codecpar;
-        (*params).codec_type = ff::AVMediaType::AVMEDIA_TYPE_VIDEO;
-        (*params).codec_id = codec_id(track.codec);
-        (*params).width = track.width as i32;
-        (*params).height = track.height as i32;
-        (*params).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
-        (*params).color_primaries = crate::av::COLOR_PRIMARIES;
-        (*params).color_trc = crate::av::COLOR_TRANSFER;
-        (*params).color_space = crate::av::COLOR_SPACE;
-        (*params).color_range = crate::av::COLOR_RANGE;
-        (*params).chroma_location = crate::av::CHROMA_LOCATION;
-
-        let extradata = ff::av_malloc(track.extradata.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize)
-            as *mut u8;
-        if extradata.is_null() {
-            bail!("could not allocate extradata");
-        }
-        std::ptr::copy_nonoverlapping(track.extradata.as_ptr(), extradata, track.extradata.len());
-        std::ptr::write_bytes(
-            extradata.add(track.extradata.len()),
-            0,
-            ff::AV_INPUT_BUFFER_PADDING_SIZE as usize,
-        );
-        (*params).extradata = extradata;
-        (*params).extradata_size = track.extradata.len() as i32;
-
-        let time_base = ff::AVRational {
-            num: 1,
-            den: track.time_base_den as i32,
-        };
-        (*stream).time_base = time_base;
-        (*stream).avg_frame_rate = ff::AVRational {
-            num: track.fps as i32,
-            den: 1,
-        };
-
-        let mut audio_streams: Vec<(usize, i32)> = Vec::with_capacity(audio.len());
-        for (position, wanted) in audio.iter().enumerate() {
-            if !wanted.usable() {
-                log::warn!(
-                    "Audio track {position} ({}) had no packets or no header and was left out",
-                    if wanted.label.is_empty() { "unnamed" } else { &wanted.label }
-                );
-                continue;
+            if faststart {
+                ff::av_freep(std::ptr::addr_of_mut!((*format_ctx).url).cast());
+                (*format_ctx).url = ff::av_strdup(path_c.as_ptr());
+                if (*format_ctx).url.is_null() {
+                    bail!("could not name the MP4 output");
+                }
             }
 
             let stream = ff::avformat_new_stream(format_ctx, std::ptr::null());
             if stream.is_null() {
-                bail!("avformat_new_stream failed for audio");
+                bail!("avformat_new_stream failed");
             }
-            let params = (*stream).codecpar;
-            (*params).codec_type = ff::AVMediaType::AVMEDIA_TYPE_AUDIO;
-            (*params).codec_id = ff::AVCodecID::AV_CODEC_ID_AAC;
-            (*params).sample_rate = wanted.sample_rate as i32;
-            (*params).format = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
-            ff::av_channel_layout_default(&mut (*params).ch_layout, wanted.channels as i32);
 
-            let extradata = ff::av_malloc(
-                wanted.extradata.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize,
-            ) as *mut u8;
+            let params = (*stream).codecpar;
+            (*params).codec_type = ff::AVMediaType::AVMEDIA_TYPE_VIDEO;
+            (*params).codec_id = codec_id(track.codec);
+            (*params).width = track.width as i32;
+            (*params).height = track.height as i32;
+            (*params).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+            (*params).color_primaries = crate::av::COLOR_PRIMARIES;
+            (*params).color_trc = crate::av::COLOR_TRANSFER;
+            (*params).color_space = crate::av::COLOR_SPACE;
+            (*params).color_range = crate::av::COLOR_RANGE;
+            (*params).chroma_location = crate::av::CHROMA_LOCATION;
+
+            let extradata = ff::av_malloc(track.extradata.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize)
+                as *mut u8;
             if extradata.is_null() {
-                bail!("could not allocate audio extradata");
+                bail!("could not allocate extradata");
             }
-            std::ptr::copy_nonoverlapping(
-                wanted.extradata.as_ptr(),
-                extradata,
-                wanted.extradata.len(),
-            );
+            std::ptr::copy_nonoverlapping(track.extradata.as_ptr(), extradata, track.extradata.len());
             std::ptr::write_bytes(
-                extradata.add(wanted.extradata.len()),
+                extradata.add(track.extradata.len()),
                 0,
                 ff::AV_INPUT_BUFFER_PADDING_SIZE as usize,
             );
             (*params).extradata = extradata;
-            (*params).extradata_size = wanted.extradata.len() as i32;
+            (*params).extradata_size = track.extradata.len() as i32;
 
-            (*stream).time_base = ff::AVRational {
+            let time_base = ff::AVRational {
                 num: 1,
                 den: track.time_base_den as i32,
             };
+            (*stream).time_base = time_base;
+            (*stream).avg_frame_rate = ff::AVRational {
+                num: track.fps as i32,
+                den: 1,
+            };
 
-            if audio_streams.is_empty() {
-                (*stream).disposition |= ff::AV_DISPOSITION_DEFAULT;
+            let mut lanes = vec![Lane {
+                index: (*stream).index,
+                time_base,
+                ticks: (track.time_base_den / track.fps.max(1) as i64).max(1),
+            }];
+            for wanted in audio {
+                let stream = ff::avformat_new_stream(format_ctx, std::ptr::null());
+                if stream.is_null() {
+                    bail!("avformat_new_stream failed for audio");
+                }
+                let params = (*stream).codecpar;
+                (*params).codec_type = ff::AVMediaType::AVMEDIA_TYPE_AUDIO;
+                (*params).codec_id = ff::AVCodecID::AV_CODEC_ID_AAC;
+                (*params).sample_rate = wanted.sample_rate as i32;
+                (*params).format = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+                ff::av_channel_layout_default(&mut (*params).ch_layout, wanted.channels as i32);
+
+                let extradata = ff::av_malloc(
+                    wanted.extradata.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+                ) as *mut u8;
+                if extradata.is_null() {
+                    bail!("could not allocate audio extradata");
+                }
+                std::ptr::copy_nonoverlapping(
+                    wanted.extradata.as_ptr(),
+                    extradata,
+                    wanted.extradata.len(),
+                );
+                std::ptr::write_bytes(
+                    extradata.add(wanted.extradata.len()),
+                    0,
+                    ff::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+                );
+                (*params).extradata = extradata;
+                (*params).extradata_size = wanted.extradata.len() as i32;
+
+                (*stream).time_base = ff::AVRational {
+                    num: 1,
+                    den: track.time_base_den as i32,
+                };
+
+                if lanes.len() == Self::FIRST_SOUND {
+                    (*stream).disposition |= ff::AV_DISPOSITION_DEFAULT;
+                }
+
+                if !wanted.label.is_empty() {
+                    name_stream(stream, &wanted.label)?;
+                }
+
+                lanes.push(Lane {
+                    index: (*stream).index,
+                    time_base,
+                    ticks: (track.time_base_den * 1024 / wanted.sample_rate.max(1) as i64).max(1),
+                });
             }
 
-            if !wanted.label.is_empty() {
-                name_stream(stream, &wanted.label)?;
+            let rc = ff::avio_open(&mut (*format_ctx).pb, path_c.as_ptr(), ff::AVIO_FLAG_WRITE);
+            if rc < 0 {
+                bail!("could not open {} for writing: {}", path.display(), av_error(rc));
+            }
+            guard.1 = true;
+
+            (*format_ctx).avoid_negative_ts = ff::AVFMT_AVOID_NEG_TS_DISABLED;
+
+            let mut options: *mut ff::AVDictionary = std::ptr::null_mut();
+            if faststart {
+                ff::av_dict_set(&mut options, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+            }
+            let rc = ff::avformat_write_header(format_ctx, &mut options);
+            ff::av_dict_free(&mut options);
+            if rc < 0 {
+                bail!("avformat_write_header failed: {}", av_error(rc));
             }
 
-            audio_streams.push((position, (*stream).index));
-        }
+            for lane in &mut lanes {
+                lane.time_base = (**(*format_ctx).streams.add(lane.index as usize)).time_base;
+            }
 
-        let rc = ff::avio_open(&mut (*format_ctx).pb, path_c.as_ptr(), ff::AVIO_FLAG_WRITE);
-        if rc < 0 {
-            bail!("could not open {} for writing: {}", path.display(), av_error(rc));
-        }
-        guard.1 = true;
+            let packet = ff::av_packet_alloc();
+            if packet.is_null() {
+                bail!("av_packet_alloc failed");
+            }
 
-        (*format_ctx).avoid_negative_ts = ff::AVFMT_AVOID_NEG_TS_DISABLED;
-
-        let mut options: *mut ff::AVDictionary = std::ptr::null_mut();
-        if faststart {
-            ff::av_dict_set(&mut options, c"movflags".as_ptr(), c"+faststart".as_ptr(), 0);
+            Ok(Self {
+                context: guard,
+                packet: PacketGuard(packet),
+                path: path.to_path_buf(),
+                time_base,
+                lanes,
+            })
         }
-        let rc = ff::avformat_write_header(format_ctx, &mut options);
-        ff::av_dict_free(&mut options);
-        if rc < 0 {
-            bail!("avformat_write_header failed: {}", av_error(rc));
-        }
+    }
 
-        let source_time_base = ff::AVRational {
-            num: 1,
-            den: track.time_base_den as i32,
+    pub(crate) fn write(
+        &mut self,
+        stream: usize,
+        source: &crate::buffer::Packet,
+        origin: i64,
+    ) -> Result<()> {
+        let Some(lane) = self.lanes.get(stream) else {
+            bail!("the MP4 has no track {stream}");
         };
-        let stream_time_bases: Vec<ff::AVRational> = (0..(*format_ctx).nb_streams)
-            .map(|i| (**(*format_ctx).streams.add(i as usize)).time_base)
-            .collect();
-
-        let origin = clip.playback_start_pts.min(clip.end_pts);
-        let frame_ticks = (track.time_base_den / track.fps.max(1) as i64).max(1);
-
-        let packet = ff::av_packet_alloc();
-        if packet.is_null() {
-            bail!("av_packet_alloc failed");
-        }
-        let _packet_guard = PacketGuard(packet);
-
-        let mut queue: Vec<(i64, i32, &crate::buffer::Packet, i64)> = clip
-            .packets
-            .iter()
-            .map(|p| (p.dts, 0i32, p, frame_ticks))
-            .collect();
-
-        for (position, index) in &audio_streams {
-            let source = &audio[*position];
-            let audio_ticks =
-                (track.time_base_den * 1024 / source.sample_rate.max(1) as i64).max(1);
-            queue.extend(
-                source
-                    .packets
-                    .iter()
-                    .map(|p| (p.dts, *index, p, audio_ticks)),
-            );
-        }
-        queue.sort_by_key(|(dts, _, _, _)| *dts);
-
-        for (_, stream_index, source, duration) in queue {
+        let packet = self.packet.0;
+        unsafe {
             let rc = ff::av_new_packet(packet, source.data.len() as i32);
             if rc < 0 {
                 bail!("av_new_packet failed: {}", av_error(rc));
@@ -394,44 +448,33 @@ fn mux(
             );
 
             let pts = source.pts - origin;
-            (*packet).stream_index = stream_index;
+            (*packet).stream_index = lane.index;
             (*packet).pts = pts;
             (*packet).dts = (source.dts - origin).min(pts);
-            (*packet).duration = duration;
+            (*packet).duration = lane.ticks;
             (*packet).flags = if source.keyframe {
                 ff::AV_PKT_FLAG_KEY
             } else {
                 0
             };
+            ff::av_packet_rescale_ts(packet, self.time_base, lane.time_base);
 
-            if let Some(target) = stream_time_bases.get(stream_index as usize) {
-                ff::av_packet_rescale_ts(packet, source_time_base, *target);
-            }
-
-            let rc = ff::av_interleaved_write_frame(format_ctx, packet);
+            let rc = ff::av_interleaved_write_frame(self.context.0, packet);
             if rc < 0 {
                 bail!("writing a packet failed: {}", av_error(rc));
             }
         }
+        Ok(())
+    }
 
-        let rc = ff::av_write_trailer(format_ctx);
+    pub(crate) fn finish(self) -> Result<u64> {
+        let rc = unsafe { ff::av_write_trailer(self.context.0) };
         if rc < 0 {
             bail!("av_write_trailer failed: {}", av_error(rc));
         }
-
-        drop(guard);
-
-        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let duration_seconds = clip.duration_seconds(track.time_base_den);
-
-        Ok(WrittenClip {
-            path: path.to_path_buf(),
-            duration_seconds,
-            size_bytes,
-            width: track.width,
-            height: track.height,
-            frames: clip.packets.len(),
-        })
+        let Self { context, path, .. } = self;
+        drop(context);
+        Ok(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
     }
 }
 

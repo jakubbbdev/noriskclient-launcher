@@ -11,6 +11,7 @@ import {
   type ExportedGif,
   type TrimmedClip,
 } from "../../services/clip-service";
+import type { JoinedClip } from "../../services/clip-montage-service";
 
 export interface CaptureError {
   code: string;
@@ -36,6 +37,7 @@ export interface ClipEngineHandlers {
   clip_export_progress?: (progress: ExportProgress) => void;
   clip_exported?: (clip: ExportedClip) => void;
   clip_gif_exported?: (gif: ExportedGif) => void;
+  clip_joined?: (joined: JoinedClip) => void;
   clip_export_cancelled?: (cancelled: CancelledExport) => void;
   clip_error?: (error: CaptureError) => void;
   clip_engine_stopped?: () => void;
@@ -48,6 +50,7 @@ const EVENTS: (keyof ClipEngineHandlers)[] = [
   "clip_export_progress",
   "clip_exported",
   "clip_gif_exported",
+  "clip_joined",
   "clip_export_cancelled",
   "clip_error",
   "clip_engine_stopped",

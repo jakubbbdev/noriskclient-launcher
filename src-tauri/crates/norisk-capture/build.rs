@@ -114,6 +114,7 @@ fn build_macos() {
         "native/Permissions.swift",
         "native/Capture.swift",
         "native/Media.swift",
+        "native/Join.swift",
         "native/Overlay.swift",
     ];
     for source in sources {

@@ -138,6 +138,14 @@ impl Frame {
         Ok(Self(frame))
     }
 
+    pub(crate) fn shared(&self) -> Result<Self> {
+        let made = unsafe { ff::av_frame_clone(self.0) };
+        if made.is_null() {
+            bail!("av_frame_clone failed");
+        }
+        Ok(Self(made))
+    }
+
     pub(crate) fn blank_like(source: &Frame, width: u32, height: u32) -> Result<Self> {
         let made = Self::alloc()?;
         unsafe {

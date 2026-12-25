@@ -231,3 +231,19 @@ fn a_gif_without_an_edit_looks_as_it_always_did() {
     };
     assert_eq!(serde_json::to_string(&request).unwrap(), r#"{"source":"a.mp4","destination":"b.gif"}"#);
 }
+
+#[test]
+fn a_montage_needs_only_its_clips_and_its_destination() {
+    let line = r#"{"type":"join_clips","parts":[{"source":"a.mp4"},{"source":"b.mp4","end_seconds":4.0}],"destination":"m.mp4"}"#;
+    let LauncherToCapture::JoinClips(request) = decode_line(line).unwrap() else {
+        panic!("not a montage");
+    };
+    assert_eq!((request.shape, request.transition, request.lines), (JoinShape::Source, JoinTransition::Cut, None));
+    assert_eq!(request.parts[1].end_seconds, Some(4.0));
+
+    let answer: CaptureToLauncher = decode_line(
+        r#"{"type":"clips_joined","path":"m.mp4","sources":["a.mp4","b.mp4"],"width":1920,"height":1080,"fps":60,"durationSeconds":9.5,"sizeBytes":12}"#,
+    )
+    .unwrap();
+    assert!(matches!(answer, CaptureToLauncher::ClipsJoined(joined) if joined.sources.len() == 2 && joined.size_bytes == 12));
+}

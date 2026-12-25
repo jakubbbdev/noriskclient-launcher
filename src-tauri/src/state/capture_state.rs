@@ -1017,6 +1017,33 @@ impl CaptureSupervisor {
                     }
                 }
             }
+            CaptureToLauncher::ClipsJoined(joined) => {
+                log::info!(
+                    "Montage of {} clips written: {} ({:.1}s, {:.1} MB)",
+                    joined.sources.len(),
+                    joined.path.display(),
+                    joined.duration_seconds,
+                    joined.size_bytes as f64 / 1e6
+                );
+                {
+                    let joined = joined.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let details = crate::utils::clip_library::describe_join(&joined);
+                        if let Err(e) = crate::utils::clip_library::write_details(&joined.path, &details) {
+                            log::warn!("Could not describe the montage: {e}");
+                        }
+                    })
+                    .await;
+                }
+
+                crate::utils::clip_library::release_destination(&joined.path);
+                if let Some(app) = self.app.read().await.as_ref() {
+                    use tauri::Emitter;
+                    if let Err(e) = app.emit("clip_joined", &joined) {
+                        log::warn!("Could not tell the UI about the montage: {e}");
+                    }
+                }
+            }
             CaptureToLauncher::ClipTrimmed(trimmed) => {
                 log::info!(
                     "Trimmed clip written: {} ({:.1}s, {:.1} MB)",

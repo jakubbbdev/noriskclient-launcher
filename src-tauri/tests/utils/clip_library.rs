@@ -924,3 +924,71 @@ fn an_unfinished_edit_shelters_its_clip_from_the_storage_limit_for_a_month() {
     enforce_bytes(&dir, 150, &[], 0).unwrap();
     assert!(!edited.exists(), "a forgotten draft must not keep its clip forever");
 }
+
+#[test]
+fn a_montage_is_numbered_and_every_one_of_its_clips_survives_the_storage_limit() {
+    let dir = temp_dir("montage-sources");
+    let parts: Vec<PathBuf> = (1..=4)
+        .map(|age| managed_clip(&dir, &format!("part{age}.mp4"), 100, 1000 - age * 10))
+        .collect();
+    write_clip(&dir, "montage.mp4", 10);
+
+    let destination = joined_destination(&dir, &parts).unwrap();
+    assert_eq!(destination.file_name().unwrap(), "montage2.mp4");
+    let next = joined_destination(&dir, &parts[..2]).unwrap();
+    assert_eq!(next.file_name().unwrap(), "montage3.mp4");
+    release_destination(&next);
+
+    assert!(parts.iter().all(|part| being_joined(part)));
+    assert!(enforce_bytes(&dir, 150, &[], 0).unwrap().is_empty());
+    assert!(parts.iter().all(|part| part.exists()));
+
+    release_destination(&destination);
+    assert!(!parts.iter().any(|part| being_joined(part)));
+    assert_eq!(enforce_bytes(&dir, 150, &[], 0).unwrap().len(), 3);
+}
+
+#[test]
+fn an_ordinary_export_does_not_count_as_a_montage() {
+    let dir = temp_dir("montage-single");
+    let clip = write_clip(&dir, "fight.mp4", 10);
+    let gif = gif_destination(&dir, &clip).unwrap();
+    assert!(!being_joined(&clip));
+    release_destination(&gif);
+}
+
+#[test]
+fn a_montage_refuses_a_clip_from_somewhere_else() {
+    let dir = temp_dir("montage-inside");
+    let outside = write_clip(&temp_dir("montage-outside"), "other.mp4", 10);
+    let inside = write_clip(&dir, "own.mp4", 10);
+    assert!(joined_destination(&dir, &[inside, outside]).is_err());
+}
+
+#[test]
+fn a_montage_keeps_the_game_and_server_only_when_all_clips_share_them() {
+    let dir = temp_dir("montage-details");
+    let clip = |name: &str, server: &str| {
+        let path = write_clip(&dir, name, 10);
+        let details = ClipDetails {
+            game: Some("Minecraft".into()),
+            server: Some(server.into()),
+            ..details_with(Vec::new())
+        };
+        write_details(&path, &details).unwrap();
+        path
+    };
+    let joined = norisk_ipc::JoinedClip {
+        path: dir.join("montage.mp4"),
+        sources: vec![clip("a.mp4", "one.net"), clip("b.mp4", "two.net")],
+        width: 1280,
+        height: 720,
+        fps: 50,
+        duration_seconds: 20.0,
+        size_bytes: 10,
+    };
+    let details = describe_join(&joined);
+    assert_eq!(details.game.as_deref(), Some("Minecraft"));
+    assert_eq!(details.server, None);
+    assert_eq!((details.width, details.height, details.fps), (1280, 720, 50));
+}

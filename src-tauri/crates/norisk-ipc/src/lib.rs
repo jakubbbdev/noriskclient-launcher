@@ -31,6 +31,7 @@ pub enum LauncherToCapture {
     TrimClip(TrimClipRequest),
     ExportVertical(ExportVerticalRequest),
     ExportGif(ExportGifRequest),
+    JoinClips(JoinClipsRequest),
     CancelExport { destination: PathBuf },
     PrepareAudioPreview(AudioPreviewRequest),
     SetBufferEnabled { enabled: bool },
@@ -262,6 +263,7 @@ pub enum CaptureToLauncher {
     ClipTrimmed(TrimmedClip),
     ClipExported(ExportedClip),
     GifExported(ExportedGif),
+    ClipsJoined(JoinedClip),
     ExportProgress(ExportProgress),
     ExportCancelled(CancelledExport),
     AudioPreviewReady(AudioPreview),
@@ -684,6 +686,79 @@ pub struct ExportedGif {
     pub duration_seconds: f64,
     pub size_bytes: u64,
     pub truncated: bool,
+}
+
+pub const JOIN_FEWEST_PARTS: usize = 2;
+pub const JOIN_MOST_PARTS: usize = 50;
+pub const JOIN_LONGEST_SECONDS: f64 = 30.0 * 60.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinShape {
+    #[default]
+    Source,
+    Landscape,
+    Portrait,
+    Square,
+}
+
+impl JoinShape {
+    pub fn ratio(self) -> Option<(i64, i64)> {
+        match self {
+            JoinShape::Source => None,
+            JoinShape::Landscape => Some((16, 9)),
+            JoinShape::Portrait => Some((9, 16)),
+            JoinShape::Square => Some((1, 1)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinTransition {
+    #[default]
+    Cut,
+    Crossfade,
+    Dip,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JoinPart {
+    pub source: PathBuf,
+    #[serde(default)]
+    pub start_seconds: Option<f64>,
+    #[serde(default)]
+    pub end_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct JoinClipsRequest {
+    pub parts: Vec<JoinPart>,
+    pub destination: PathBuf,
+    #[serde(default)]
+    pub shape: JoinShape,
+    #[serde(default)]
+    pub lines: Option<u32>,
+    #[serde(default)]
+    pub transition: JoinTransition,
+    #[serde(default)]
+    pub transition_seconds: f64,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinedClip {
+    pub path: PathBuf,
+    pub sources: Vec<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_seconds: f64,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

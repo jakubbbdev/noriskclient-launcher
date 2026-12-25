@@ -346,6 +346,7 @@ pub async fn clip_storage_usage() -> Result<crate::utils::clip_library::StorageU
 #[tauri::command]
 pub async fn clip_delete(app: tauri::AppHandle, path: std::path::PathBuf) -> Result<(), CommandError> {
     refuse_while_editing(&app, &path)?;
+    super::clip_montage::refuse_while_joining(&path)?;
     let dir = clip_dir().await?;
     crate::utils::clip_library::delete(&dir, &path)?;
     log::info!("Deleted clip {}", path.display());
@@ -473,7 +474,7 @@ async fn engine_running(state: &State) -> crate::error::Result<()> {
     Err(crate::error::AppError::ClipEngineOff)
 }
 
-async fn dispatch(
+pub(super) async fn dispatch(
     state: &State,
     destination: &std::path::Path,
     command: LauncherToCapture,
@@ -632,7 +633,7 @@ pub async fn clip_trim(
     Ok(destination)
 }
 
-async fn clip_dir() -> Result<std::path::PathBuf, CommandError> {
+pub(super) async fn clip_dir() -> Result<std::path::PathBuf, CommandError> {
     let state = State::get().await?;
     let config = state.config_manager.get_config().await;
     Ok(config.clips.resolved_output_dir())
@@ -722,6 +723,7 @@ pub async fn clip_rename(
     name: String,
 ) -> Result<std::path::PathBuf, CommandError> {
     refuse_while_editing(&app, &path)?;
+    super::clip_montage::refuse_while_joining(&path)?;
     let dir = clip_dir().await?;
     let renamed = crate::utils::clip_library::rename(&dir, &path, &name)?;
     log::info!("Renamed {} to {}", path.display(), renamed.display());

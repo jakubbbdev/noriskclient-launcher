@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "@iconify/react";
 import { useTranslation } from "react-i18next";
 import { toast } from "react-hot-toast";
@@ -35,6 +35,10 @@ import {
 } from "../../services/clip-service";
 import { ClipIconButton } from "./ClipIconButton";
 import { ClipThumbnail } from "./ClipThumbnail";
+import { FEWEST_PARTS, toggled } from "./montage/montage";
+import { MontageBar } from "./montage/MontageBar";
+import { MontageView } from "./montage/MontageView";
+import { PickableClip } from "./montage/PickableClip";
 import { RenameClipModal } from "./RenameClipModal";
 import { VerticalExport } from "./VerticalExport";
 import { clipFailure, useClipEngineEvents } from "./useClipEngineEvents";
@@ -87,6 +91,8 @@ export function ClipGallery({
   const [renaming, setRenaming] = useState<ClipEntry | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [gifting, setGifting] = useState<string[]>([]);
+  const [picked, setPicked] = useState<string[] | null>(null);
+  const [montage, setMontage] = useState<ClipEntry[] | null>(null);
   const gifs = useRef(new Set<string>());
 
   const refresh = useCallback(async () => {
@@ -138,6 +144,7 @@ export function ClipGallery({
     clip_saved: () => void refresh(),
     clip_trimmed: (clip) => void follow(clip),
     clip_exported: (clip) => void follow(clip),
+    clip_joined: () => void refresh(),
     clip_gif_exported: (gif) => {
       if (![...gifs.current].some((path) => samePath(path, gif.source))) return;
       gifDone(gif.source);
@@ -300,7 +307,9 @@ export function ClipGallery({
     );
   }
 
-  if (clips.length === 0) {
+  const chosen = (picked ?? []).flatMap((path) => clips.find((clip) => clip.path === path) ?? []);
+
+  if (clips.length === 0 && montage === null) {
     return (
       <EmptyState
         icon="solar:video-library-bold"
@@ -311,6 +320,16 @@ export function ClipGallery({
     );
   }
 
+  const montageBar = (
+    <MontageBar
+      count={picked && chosen.length}
+      onStart={() => setPicked([])}
+      onStop={() => setPicked(null)}
+      onOpen={() => setMontage(chosen)}
+      t={t}
+    />
+  );
+
   return (
     <div className="flex flex-col gap-4">
       {usage && (
@@ -320,8 +339,11 @@ export function ClipGallery({
           shown={shown.length}
           filtered={shown.length !== clips.length}
           t={t}
-        />
+        >
+          {picked === null && clips.length >= FEWEST_PARTS && montageBar}
+        </StorageBar>
       )}
+      {picked !== null && montageBar}
 
       {shown.length === 0 && (
         <EmptyState
@@ -353,28 +375,37 @@ export function ClipGallery({
 
           <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">
             {month.clips.map((clip, index) => (
-              <ClipCard
+              <PickableClip
                 key={clip.path}
-                clip={clip}
-                index={index}
-                busy={busy === clip.path || gifting.includes(clip.path) || isSharing(clip.path)}
-                onPlay={() => {
-                  setSelected(clip);
-                  void trackEvent("clip_played", { duration_s: clip.durationSeconds });
-                }}
-                onReveal={() =>
-                  void revealClip(clip.path).catch((e) => toast.error(parseErrorMessage(e)))
+                picking={picked !== null}
+                place={chosen.indexOf(clip) + 1}
+                name={clip.name}
+                onToggle={() =>
+                  setPicked(toggled(chosen.map((entry) => entry.path), clip.path))
                 }
-                onEdit={() => edit(clip)}
-                onDelete={() => void remove(clip)}
-                onFavourite={(favourite) => void setFavourite(clip, favourite)}
-                onRename={() => setRenaming(clip)}
-                onThumbnail={refresh}
-                onVertical={() => setVertical(clip)}
-                onGif={() => void makeGif(clip)}
-                onShare={() => void shareClip(clip)}
-                t={t}
-              />
+              >
+                <ClipCard
+                  clip={clip}
+                  index={index}
+                  busy={busy === clip.path || gifting.includes(clip.path) || isSharing(clip.path)}
+                  onPlay={() => {
+                    setSelected(clip);
+                    void trackEvent("clip_played", { duration_s: clip.durationSeconds });
+                  }}
+                  onReveal={() =>
+                    void revealClip(clip.path).catch((e) => toast.error(parseErrorMessage(e)))
+                  }
+                  onEdit={() => edit(clip)}
+                  onDelete={() => void remove(clip)}
+                  onFavourite={(favourite) => void setFavourite(clip, favourite)}
+                  onRename={() => setRenaming(clip)}
+                  onThumbnail={refresh}
+                  onVertical={() => setVertical(clip)}
+                  onGif={() => void makeGif(clip)}
+                  onShare={() => void shareClip(clip)}
+                  t={t}
+                />
+              </PickableClip>
             ))}
           </div>
         </div>
@@ -409,6 +440,19 @@ export function ClipGallery({
           onDone={() => {
             setVertical(null);
             void refresh();
+          }}
+          t={t}
+        />
+      )}
+
+      {montage && (
+        <MontageView
+          chosen={montage}
+          clips={clips}
+          onRefresh={() => void refresh()}
+          onClose={(made) => {
+            setMontage(null);
+            if (made) setPicked(null);
           }}
           t={t}
         />
@@ -712,12 +756,14 @@ function StorageBar({
   count,
   shown,
   filtered,
+  children,
   t,
 }: {
   usage: ClipStorageUsage;
   count: number;
   shown: number;
   filtered: boolean;
+  children?: ReactNode;
   t: Translate;
 }) {
   const accentColor = useThemeStore((state) => state.accentColor);
@@ -754,6 +800,7 @@ function StorageBar({
           ? formatBytes(usage.usedBytes)
           : `${formatBytes(usage.usedBytes)} / ${formatBytes(usage.limitBytes)}`}
       </span>
+      {children}
     </div>
   );
 }
